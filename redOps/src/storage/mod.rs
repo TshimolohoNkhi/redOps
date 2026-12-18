@@ -6,6 +6,7 @@ use crate::{
     core::Assessment,
     discovery::{DiscoveredPort, HostDiscoveryRun, NetworkDiscoveryRun},
     execution::ScanRun,
+    jobs::ScanJob,
 };
 
 /// Numbered SQL files from the `migrations` folder, built into the app.
@@ -327,6 +328,85 @@ impl Storage {
         from_json(rows)
     }
 
+    /// Records a scan attempt, or updates it as it moves from running to its end state.
+    pub async fn save_scan_job(&self, job: &ScanJob) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO scan_jobs (id, assessment_id, kind, environment, target, status,
+                                    progress_done, progress_total, partial, reason, started_at, ended_at,
+                                    machine_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, to_timestamp($11::bigint),
+                     CASE WHEN $12::bigint IS NULL THEN NULL ELSE to_timestamp($12::bigint) END,
+                     $13)
+             ON CONFLICT (id) DO UPDATE SET
+                 status = EXCLUDED.status,
+                 progress_done = EXCLUDED.progress_done,
+                 progress_total = EXCLUDED.progress_total,
+                 partial = EXCLUDED.partial,
+                 reason = EXCLUDED.reason,
+                 ended_at = EXCLUDED.ended_at",
+        )
+        .bind(&job.id)
+        .bind(&job.assessment_id)
+        .bind(label(&job.kind)?)
+        .bind(label(&job.environment)?)
+        .bind(&job.target)
+        .bind(label(&job.status)?)
+        .bind(i32::try_from(job.progress_done).unwrap_or(i32::MAX))
+        .bind(i32::try_from(job.progress_total).unwrap_or(i32::MAX))
+        .bind(job.partial)
+        .bind(&job.reason)
+        .bind(job.started_at)
+        .bind(job.ended_at)
+        .bind(&job.machine_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Loads an assessment's scan attempts, newest first.
+    pub async fn list_scan_jobs(&self, assessment_id: &str) -> Result<Vec<ScanJob>, String> {
+        let rows = sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_object(
+                 'id', id, 'assessmentId', assessment_id, 'kind', kind,
+                 'environment', environment, 'target', target, 'status', status,
+                 'progressDone', progress_done, 'progressTotal', progress_total,
+                 'partial', partial, 'reason', reason,
+                 'startedAt', EXTRACT(EPOCH FROM started_at)::bigint,
+                 'endedAt', EXTRACT(EPOCH FROM ended_at)::bigint,
+                 'machineId', machine_id)
+             FROM scan_jobs WHERE assessment_id = $1 ORDER BY started_at DESC, id DESC",
+        )
+        .bind(assessment_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        from_json(rows)
+    }
+
+    /// Run when redOps starts. This machine is not running any scan yet, so any active
+    /// scan the database still holds for it was cut off when redOps closed. It is marked
+    /// failed, not completed. Its results were only held in memory, so none exist.
+    ///
+    /// Scans that belong to other machines sharing the database are left alone: they
+    /// may well be running right now. (Scans from before machines were tracked have
+    /// no owner, so any machine may tidy those.)
+    pub async fn mark_interrupted_jobs(&self, machine_id: &str) -> Result<u64, String> {
+        let result = sqlx::query(
+            "UPDATE scan_jobs
+             SET status = 'failed',
+                 reason = 'redOps closed while this scan was running. No results were kept',
+                 ended_at = NOW()
+             WHERE status IN ('queued', 'running', 'paused')
+               AND (machine_id = $1 OR machine_id IS NULL)",
+        )
+        .bind(machine_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(result.rows_affected())
+    }
+
     /// Saves a host-discovery run and all of its port results, or nothing.
     pub async fn save_discovery_run(&self, run: &HostDiscoveryRun) -> Result<(), String> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
@@ -496,7 +576,7 @@ impl Storage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Database tests. Each test builds its own empty database, named
     //! `redops_test_<random>`, and deletes it afterwards. They read
     //! `TEST_DATABASE_URL` (a login that may create databases) and never read
@@ -512,6 +592,7 @@ mod tests {
         },
         discovery::{DiscoveredHost, DiscoveredPort, PortOutcome},
         execution::ScanOutcome,
+        jobs::JobStatus,
     };
     use uuid::Uuid;
 
@@ -542,7 +623,7 @@ mod tests {
     }
 
     /// A disposable database that is deleted when it goes out of scope.
-    struct TestDb {
+    pub(crate) struct TestDb {
         admin_url: String,
         name: String,
         pub url: String,
@@ -550,7 +631,7 @@ mod tests {
 
     impl TestDb {
         /// Returns None (and says why) when TEST_DATABASE_URL is not set.
-        async fn create() -> Option<Self> {
+        pub(crate) async fn create() -> Option<Self> {
             let admin_url = match std::env::var("TEST_DATABASE_URL") {
                 Ok(url) if !url.is_empty() => url,
                 _ => {
@@ -569,7 +650,7 @@ mod tests {
             })
         }
 
-        async fn storage(&self) -> Storage {
+        pub(crate) async fn storage(&self) -> Storage {
             Storage::connect(&self.url)
                 .await
                 .expect("test database should accept connections")
@@ -716,9 +797,251 @@ mod tests {
                 "network_discovery_runs",
                 "network_host_ports",
                 "network_hosts",
+                "scan_jobs",
                 "scan_runs"
             ]
         );
+    }
+
+    fn job(id: &str, assessment_id: &str) -> ScanJob {
+        ScanJob {
+            id: id.to_owned(),
+            assessment_id: assessment_id.to_owned(),
+            kind: crate::safety::ScanKind::NetworkRange,
+            environment: crate::core::EnvironmentKind::Development,
+            target: "10.0.0.0/30".to_owned(),
+            status: JobStatus::Running,
+            progress_done: 0,
+            progress_total: 0,
+            partial: false,
+            reason: None,
+            started_at: 100,
+            ended_at: None,
+            machine_id: None,
+            remote: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_job_is_recorded_when_it_starts_and_updated_when_it_ends() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+
+        let mut started = job("j1", "a1");
+        storage.save_scan_job(&started).await.unwrap();
+        assert_eq!(
+            storage.list_scan_jobs("a1").await.unwrap(),
+            [started.clone()]
+        );
+
+        started.status = JobStatus::Cancelled;
+        started.partial = true;
+        started.reason = Some("Stopped by the user".to_owned());
+        started.progress_done = 40;
+        started.progress_total = 1016;
+        started.ended_at = Some(160);
+        storage.save_scan_job(&started).await.unwrap();
+
+        // Saving again updates the same attempt; it does not add a second one.
+        assert_eq!(storage.list_scan_jobs("a1").await.unwrap(), [started]);
+    }
+
+    #[tokio::test]
+    async fn scan_jobs_stay_with_their_assessment_newest_first() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        storage
+            .save_assessment(&assessment("a2", "Two"))
+            .await
+            .unwrap();
+        let older = job("old", "a1");
+        let mut newer = job("new", "a1");
+        newer.started_at = 200;
+        storage.save_scan_job(&older).await.unwrap();
+        storage.save_scan_job(&newer).await.unwrap();
+        storage.save_scan_job(&job("other", "a2")).await.unwrap();
+
+        let ids: Vec<String> = storage
+            .list_scan_jobs("a1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(ids, ["new", "old"]);
+    }
+
+    #[tokio::test]
+    async fn a_job_for_a_missing_assessment_is_rejected() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        assert!(storage.save_scan_job(&job("j1", "nope")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_database_refuses_a_finished_job_with_no_end_time() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        let mut finished = job("j1", "a1");
+        finished.status = JobStatus::Completed; // but ended_at is still None
+        assert!(storage.save_scan_job(&finished).await.is_err());
+    }
+
+    fn job_of(id: &str, machine: Option<&str>, status: JobStatus) -> ScanJob {
+        let mut job = job(id, "a1");
+        job.machine_id = machine.map(str::to_owned);
+        job.status = status;
+        if !status.is_active() {
+            job.ended_at = Some(150);
+        }
+        job
+    }
+
+    #[tokio::test]
+    async fn jobs_cut_off_by_closing_redops_are_marked_failed_not_completed() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        let done = job_of("done", Some("me"), JobStatus::Completed);
+        let mut cancelled = job_of("cancelled", Some("me"), JobStatus::Cancelled);
+        cancelled.partial = true;
+        for each in [
+            &done,
+            &cancelled,
+            &job_of("running", Some("me"), JobStatus::Running),
+            &job_of("paused", Some("me"), JobStatus::Paused),
+        ] {
+            storage.save_scan_job(each).await.unwrap();
+        }
+
+        assert_eq!(storage.mark_interrupted_jobs("me").await.unwrap(), 2);
+
+        let jobs = storage.list_scan_jobs("a1").await.unwrap();
+        let find = |id: &str| jobs.iter().find(|job| job.id == id).unwrap().clone();
+        for id in ["running", "paused"] {
+            let cut_off = find(id);
+            assert_eq!(cut_off.status, JobStatus::Failed);
+            assert!(cut_off.ended_at.is_some());
+            assert!(cut_off.reason.unwrap().contains("closed"));
+        }
+        // Scans that had really ended are left exactly as they were.
+        assert_eq!(find("done"), done);
+        assert_eq!(find("cancelled"), cancelled);
+        // Running it again finds nothing left to fix.
+        assert_eq!(storage.mark_interrupted_jobs("me").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn starting_redops_on_one_machine_never_fails_a_scan_running_on_another() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        let running_on_a = job_of("on-a", Some("machine-a"), JobStatus::Running);
+        let paused_on_a = job_of("paused-on-a", Some("machine-a"), JobStatus::Paused);
+        let stale_on_b = job_of("stale-on-b", Some("machine-b"), JobStatus::Running);
+        for each in [&running_on_a, &paused_on_a, &stale_on_b] {
+            storage.save_scan_job(each).await.unwrap();
+        }
+
+        // Machine B starts up (for example, a second person opens redOps).
+        assert_eq!(storage.mark_interrupted_jobs("machine-b").await.unwrap(), 1);
+
+        let jobs = storage.list_scan_jobs("a1").await.unwrap();
+        let find = |id: &str| jobs.iter().find(|job| job.id == id).unwrap().clone();
+        assert_eq!(
+            find("on-a"),
+            running_on_a,
+            "machine A's scan must be untouched"
+        );
+        assert_eq!(find("paused-on-a"), paused_on_a);
+        assert_eq!(
+            find("stale-on-b").status,
+            JobStatus::Failed,
+            "B's own cut-off scan is cleaned up"
+        );
+    }
+
+    #[tokio::test]
+    async fn scans_recorded_before_machines_were_tracked_can_be_tidied_by_any_machine() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        storage
+            .save_scan_job(&job_of("old", None, JobStatus::Running))
+            .await
+            .unwrap();
+        assert_eq!(storage.mark_interrupted_jobs("anyone").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_machine_that_started_a_scan_is_remembered_and_not_overwritten_by_updates() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        let mut started = job_of("j1", Some("machine-a"), JobStatus::Running);
+        storage.save_scan_job(&started).await.unwrap();
+
+        started.status = JobStatus::Completed;
+        started.ended_at = Some(160);
+        started.machine_id = Some("machine-b".to_owned()); // a later update must not change the owner
+        storage.save_scan_job(&started).await.unwrap();
+
+        let saved = &storage.list_scan_jobs("a1").await.unwrap()[0];
+        assert_eq!(saved.machine_id.as_deref(), Some("machine-a"));
+        assert_eq!(saved.status, JobStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn every_table_has_row_level_security_and_redops_still_works() {
+        let db = test_db!();
+        let storage = db.storage().await;
+        use sqlx::Connection;
+        let mut connection = sqlx::PgConnection::connect(&db.url).await.unwrap();
+        let open_tables: Vec<String> = sqlx::query_scalar(
+            "SELECT tablename::text FROM pg_tables
+             WHERE schemaname = 'public' AND NOT rowsecurity ORDER BY 1",
+        )
+        .fetch_all(&mut connection)
+        .await
+        .unwrap();
+        // A migration that adds a table must also enable row-level security on it.
+        assert!(
+            open_tables.is_empty(),
+            "tables without row-level security: {open_tables:?}"
+        );
+
+        // redOps connects as the owner, which row-level security does not restrict.
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        assert_eq!(storage.list_assessments().await.unwrap().len(), 1);
+        storage.save_scan_job(&job("j1", "a1")).await.unwrap();
+        assert_eq!(storage.list_scan_jobs("a1").await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -925,7 +1248,7 @@ mod tests {
     async fn a_new_database_is_set_up_by_migrations_alone() {
         let db = test_db!();
         let storage = db.storage().await;
-        assert_eq!(applied_versions(&db.url).await, [1, 2, 3]);
+        assert_eq!(applied_versions(&db.url).await, [1, 2, 3, 4, 5, 6]);
         // And it is usable.
         storage
             .save_assessment(&assessment("a1", "One"))
@@ -940,7 +1263,7 @@ mod tests {
         db.storage().await;
         db.storage().await;
         db.storage().await;
-        assert_eq!(applied_versions(&db.url).await, [1, 2, 3]);
+        assert_eq!(applied_versions(&db.url).await, [1, 2, 3, 4, 5, 6]);
     }
 
     /// Writes numbered .sql files into a fresh folder and returns a runner for them.
@@ -1312,7 +1635,7 @@ mod tests {
 
         let storage = db.storage().await; // runs migration 2
 
-        assert_eq!(applied_versions(&db.url).await, [1, 2, 3]);
+        assert_eq!(applied_versions(&db.url).await, [1, 2, 3, 4, 5, 6]);
 
         let moved = storage.get_assessment("legacy-a1").await.unwrap().unwrap();
         assert_eq!(moved.name, "Saved long ago");
@@ -1370,5 +1693,116 @@ mod tests {
         assert_eq!(count(&db.url, "assessments").await, 1);
         assert!(!table_exists(&db.url, "legacy_assessments").await);
         assert!(!table_exists(&db.url, "assessment_environments").await);
+    }
+
+    // ---------- how a finished scan is recorded ----------
+
+    use crate::jobs::{ActiveScans, Finish, ScanControl, settle};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Runs `settle` for a scan that planned 10 checks and made 4.
+    async fn settle_scan(
+        storage: &Storage,
+        outcome: Result<(Option<u8>, Finish), String>,
+        save_result: Result<(), String>,
+    ) -> (ScanJob, bool) {
+        let scans = ActiveScans::default();
+        let started = job("j1", "a1");
+        let control = ScanControl::new();
+        scans.try_start(&started, 0, &control).unwrap();
+        storage.save_scan_job(&started).await.unwrap();
+        control.set_total(10);
+        control.add_done(4);
+
+        let saved = AtomicBool::new(false);
+        let settled = settle(storage, &scans, started, &control, outcome, |_| {
+            saved.store(true, Ordering::Relaxed);
+            async { save_result }
+        })
+        .await;
+
+        // Whatever happened, the target is free for a new scan again.
+        assert!(scans.control("j1").is_none());
+        // And the database says the same as the returned job.
+        assert_eq!(
+            storage.list_scan_jobs("a1").await.unwrap(),
+            std::slice::from_ref(&settled)
+        );
+        (settled, saved.load(Ordering::Relaxed))
+    }
+
+    async fn storage_with_assessment(db: &TestDb) -> Storage {
+        let storage = db.storage().await;
+        storage
+            .save_assessment(&assessment("a1", "One"))
+            .await
+            .unwrap();
+        storage
+    }
+
+    #[tokio::test]
+    async fn a_stopped_scan_keeps_its_results_and_is_marked_cancelled_and_partial() {
+        let db = test_db!();
+        let storage = storage_with_assessment(&db).await;
+        let (job, saved) = settle_scan(&storage, Ok((Some(1), Finish::Cancelled)), Ok(())).await;
+
+        assert!(saved, "what the scan found before the stop must be kept");
+        assert_eq!(job.status, JobStatus::Cancelled);
+        assert!(job.partial);
+        assert!(job.reason.is_some());
+        assert!(job.ended_at.is_some());
+        assert_eq!((job.progress_done, job.progress_total), (4, 10));
+    }
+
+    #[tokio::test]
+    async fn a_scan_stopped_before_finding_anything_is_still_recorded_as_cancelled() {
+        let db = test_db!();
+        let storage = storage_with_assessment(&db).await;
+        let (job, saved) = settle_scan(&storage, Ok((None, Finish::Cancelled)), Ok(())).await;
+        assert!(!saved);
+        assert_eq!(job.status, JobStatus::Cancelled);
+        assert!(job.partial);
+    }
+
+    #[tokio::test]
+    async fn a_finished_scan_is_completed_with_full_progress_and_is_not_partial() {
+        let db = test_db!();
+        let storage = storage_with_assessment(&db).await;
+        let (job, saved) = settle_scan(&storage, Ok((Some(1), Finish::Completed)), Ok(())).await;
+
+        assert!(saved);
+        assert_eq!(job.status, JobStatus::Completed);
+        assert!(!job.partial);
+        assert_eq!(job.reason, None);
+        assert_eq!((job.progress_done, job.progress_total), (10, 10));
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_failed_is_failed_with_its_reason_and_saves_no_results() {
+        let db = test_db!();
+        let storage = storage_with_assessment(&db).await;
+        let (job, saved) =
+            settle_scan(&storage, Err("target unreachable".to_owned()), Ok(())).await;
+
+        assert!(!saved);
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.reason.as_deref(), Some("target unreachable"));
+        assert!(!job.partial);
+        // Failed is not "completed": progress is left where it stopped.
+        assert_eq!((job.progress_done, job.progress_total), (4, 10));
+    }
+
+    #[tokio::test]
+    async fn results_that_could_not_be_saved_never_read_as_a_success() {
+        let db = test_db!();
+        let storage = storage_with_assessment(&db).await;
+        let (job, _) = settle_scan(
+            &storage,
+            Ok((Some(1), Finish::Completed)),
+            Err("disk full".to_owned()),
+        )
+        .await;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(job.reason.unwrap().contains("disk full"));
     }
 }

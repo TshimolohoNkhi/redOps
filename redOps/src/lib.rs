@@ -6,6 +6,7 @@ pub mod discovery;
 pub mod engines;
 pub mod evidence;
 pub mod execution;
+pub mod jobs;
 pub mod reporting;
 pub mod safety;
 pub mod storage;
@@ -24,6 +25,10 @@ pub fn run() {
             app::commands::discover_host_ports,
             app::commands::list_network_discovery_runs,
             app::commands::discover_network_range,
+            app::commands::list_scan_jobs,
+            app::commands::pause_scan,
+            app::commands::resume_scan,
+            app::commands::cancel_scan,
         ])
         .setup(|app| {
             use tauri::Manager;
@@ -34,7 +39,15 @@ pub fn run() {
             })?;
             let storage = tauri::async_runtime::block_on(storage::Storage::connect(&database_url))
                 .map_err(std::io::Error::other)?;
-            app.manage(app::AppState::new(storage));
+            // This machine's permanent id, so a shared database can tell whose scan is whose.
+            let data_folder = app.path().app_data_dir().map_err(std::io::Error::other)?;
+            let machine_id =
+                jobs::load_or_create_machine_id(&data_folder).map_err(std::io::Error::other)?;
+            // No scan of ours survives a restart, so any of ours still marked active was cut
+            // off. Scans of other machines sharing this database are left alone.
+            tauri::async_runtime::block_on(storage.mark_interrupted_jobs(&machine_id))
+                .map_err(std::io::Error::other)?;
+            app.manage(app::AppState::new(storage, machine_id));
             Ok(())
         })
         .run(tauri::generate_context!())

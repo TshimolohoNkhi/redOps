@@ -464,6 +464,30 @@ pub async fn within_run_limit<T>(
     }
 }
 
+/// Like `within_run_limit`, but the clock stops while the scan is paused, so a
+/// scan the user paused is not cut off for being slow.
+pub async fn within_run_limit_controlled<T>(
+    limits: &ScanLimits,
+    control: &crate::jobs::ScanControl,
+    run: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::pin!(run);
+    let mut remaining = limits.max_run();
+    loop {
+        let started = std::time::Instant::now();
+        tokio::select! {
+            result = &mut run => return result,
+            _ = tokio::time::sleep(remaining) => {
+                return Err(ScanDenied::RunTimeLimit(limits.max_run_seconds).to_string());
+            }
+            _ = control.paused() => {
+                remaining = remaining.saturating_sub(started.elapsed());
+                control.not_paused().await;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PrivateRange {
     pub first: u32,
@@ -1021,5 +1045,52 @@ mod tests {
         let result: Result<(), String> =
             within_run_limit(&limits, async { Err("boom".to_owned()) }).await;
         assert_eq!(result.unwrap_err(), "boom");
+    }
+
+    // ---------- the run clock and pausing ----------
+
+    #[tokio::test(start_paused = true)]
+    async fn time_spent_paused_does_not_count_against_the_run_limit() {
+        let limits = ScanLimits {
+            max_run_seconds: 5,
+            ..ScanLimits::for_kind(ScanKind::SinglePort)
+        };
+        let control = crate::jobs::ScanControl::new();
+
+        let pauser = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            pauser.pause();
+            tokio::time::sleep(Duration::from_secs(60)).await; // far longer than the limit
+            pauser.resume();
+        });
+
+        let worker = control.clone();
+        let result = within_run_limit_controlled(&limits, &control, async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            worker
+                .checkpoint()
+                .await
+                .map_err(|_| "stopped".to_owned())?; // waits out the pause
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok("finished")
+        })
+        .await;
+        assert_eq!(result, Ok("finished"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_that_runs_too_long_is_still_stopped_by_the_controlled_limit() {
+        let limits = ScanLimits {
+            max_run_seconds: 2,
+            ..ScanLimits::for_kind(ScanKind::SinglePort)
+        };
+        let control = crate::jobs::ScanControl::new();
+        let result = within_run_limit_controlled(&limits, &control, async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        })
+        .await;
+        assert!(result.unwrap_err().contains("stopped after 2 seconds"));
     }
 }

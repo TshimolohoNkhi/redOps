@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     core::{Assessment, EnvironmentKind},
+    jobs::{Finish, ScanControl},
     safety::{
         self, ApprovedScope, COMMON_TCP_PORTS, DEVICE_CHECK_PORTS, ScanDenied, ScanKind,
         ScanLimits, ScanRequest,
@@ -116,6 +117,17 @@ pub async fn discover_host(
     assessment: &Assessment,
     request: &DiscoverHostRequest,
 ) -> Result<HostDiscoveryRun, String> {
+    let (run, _) = discover_host_controlled(assessment, request, &ScanControl::new()).await?;
+    Ok(run)
+}
+
+/// The same check, but the user can pause or stop it while it runs.
+/// A stopped check returns the ports it finished, and says it was stopped.
+pub async fn discover_host_controlled(
+    assessment: &Assessment,
+    request: &DiscoverHostRequest,
+    control: &ScanControl,
+) -> Result<(HostDiscoveryRun, Finish), String> {
     let approved = safety::authorize_scan(
         assessment,
         &ScanRequest {
@@ -137,10 +149,17 @@ pub async fn discover_host(
     let address = resolved[0].to_string();
 
     let limits = approved.limits;
-    let results = safety::within_run_limit(&limits, async {
+    control.set_total(COMMON_TCP_PORTS.len() as u32);
+    let (results, finish) = safety::within_run_limit_controlled(&limits, control, async {
         let mut results = Vec::with_capacity(COMMON_TCP_PORTS.len());
+        let mut finish = Finish::Completed;
         // Only a few connection attempts at a time, to avoid sending a burst of traffic.
         for port_group in COMMON_TCP_PORTS.chunks(limits.max_parallel as usize) {
+            // Waits here while paused; once stopped, no new connection is opened.
+            if control.checkpoint().await.is_err() {
+                finish = Finish::Cancelled;
+                break;
+            }
             let mut attempts = JoinSet::new();
             for port in port_group {
                 let address = address.clone();
@@ -149,25 +168,31 @@ pub async fn discover_host(
                     check_port_with_timeout(address, port, limits.connect_timeout()).await
                 });
             }
-            while let Some(result) = attempts.join_next().await {
-                let result = result.map_err(|error| format!("Port check task failed: {error}"))?;
-                results.push(result);
+            let (batch, stopped) = collect_batch(attempts, control).await?;
+            control.add_done(batch.len() as u32);
+            results.extend(batch);
+            if stopped {
+                finish = Finish::Cancelled;
+                break;
             }
         }
         results.sort_by_key(|result| result.port);
-        Ok(results)
+        Ok((results, finish))
     })
     .await?;
 
-    Ok(HostDiscoveryRun {
-        id: Uuid::new_v4().to_string(),
-        assessment_id: assessment.id.clone(),
-        environment: request.environment,
-        target: approved.target.address.clone(),
-        results,
-        created_at: now_seconds(),
-        approved_scope: Some(scope),
-    })
+    Ok((
+        HostDiscoveryRun {
+            id: Uuid::new_v4().to_string(),
+            assessment_id: assessment.id.clone(),
+            environment: request.environment,
+            target: approved.target.address.clone(),
+            results,
+            created_at: now_seconds(),
+            approved_scope: Some(scope),
+        },
+        finish,
+    ))
 }
 
 /// Checks common TCP ports across one small, private IPv4 range the user confirmed.
@@ -175,6 +200,17 @@ pub async fn discover_network(
     assessment: &Assessment,
     request: &DiscoverNetworkRequest,
 ) -> Result<NetworkDiscoveryRun, String> {
+    let (run, _) = discover_network_controlled(assessment, request, &ScanControl::new()).await?;
+    Ok(run)
+}
+
+/// The same scan, but the user can pause or stop it while it runs.
+/// A stopped scan returns the hosts it reached, and says it was stopped.
+pub async fn discover_network_controlled(
+    assessment: &Assessment,
+    request: &DiscoverNetworkRequest,
+    control: &ScanControl,
+) -> Result<(NetworkDiscoveryRun, Finish), String> {
     let approved = safety::authorize_scan(
         assessment,
         &ScanRequest {
@@ -189,24 +225,40 @@ pub async fn discover_network(
     let scope = approved.scope(addresses.clone());
     let limits = approved.limits;
 
-    let hosts = safety::within_run_limit(&limits, scan_range(&addresses, &limits)).await?;
+    let scan = safety::within_run_limit_controlled(
+        &limits,
+        control,
+        scan_range(&addresses, &limits, control),
+    )
+    .await?;
 
-    Ok(NetworkDiscoveryRun {
-        id: Uuid::new_v4().to_string(),
-        assessment_id: assessment.id.clone(),
-        environment: request.environment,
-        range: approved.target.address.clone(),
-        addresses_checked: addresses.len(),
-        hosts,
-        created_at: now_seconds(),
-        approved_scope: Some(scope),
-    })
+    Ok((
+        NetworkDiscoveryRun {
+            id: Uuid::new_v4().to_string(),
+            assessment_id: assessment.id.clone(),
+            environment: request.environment,
+            range: approved.target.address.clone(),
+            addresses_checked: scan.addresses_checked,
+            hosts: scan.hosts,
+            created_at: now_seconds(),
+            approved_scope: Some(scope),
+        },
+        scan.finish,
+    ))
+}
+
+struct RangeScan {
+    hosts: Vec<DiscoveredHost>,
+    /// Addresses that were fully looked at. Fewer than the range if the scan was stopped.
+    addresses_checked: usize,
+    finish: Finish,
 }
 
 async fn scan_range(
     addresses: &[String],
     limits: &ScanLimits,
-) -> Result<Vec<DiscoveredHost>, String> {
+    control: &ScanControl,
+) -> Result<RangeScan, String> {
     let mut host_results = vec![Vec::new(); addresses.len()];
 
     // First look for a response on four common ports across the selected range.
@@ -217,30 +269,50 @@ async fn scan_range(
         }
     }
     ensure_within_request_limit(probes.len(), limits)?;
-    run_network_probes(&probes, &mut host_results, limits).await?;
+    control.set_total(probes.len() as u32);
+    let mut finish = Finish::Completed;
+    if run_network_probes(&probes, &mut host_results, limits, control).await? {
+        finish = Finish::Cancelled;
+    }
 
-    // Only try the rest of the common ports on addresses that replied above.
-    let mut follow_up_probes = Vec::new();
-    for (index, address) in addresses.iter().enumerate() {
-        let replied = host_results[index]
-            .iter()
-            .any(|result| matches!(result.outcome, PortOutcome::Open | PortOutcome::Closed));
-        if replied {
-            for port in COMMON_TCP_PORTS {
-                if !DEVICE_CHECK_PORTS.contains(&port) {
-                    follow_up_probes.push((index, address.clone(), port));
+    if finish == Finish::Completed {
+        // Only try the rest of the common ports on addresses that replied above.
+        let mut follow_up_probes = Vec::new();
+        for (index, address) in addresses.iter().enumerate() {
+            let replied = host_results[index]
+                .iter()
+                .any(|result| matches!(result.outcome, PortOutcome::Open | PortOutcome::Closed));
+            if replied {
+                for port in COMMON_TCP_PORTS {
+                    if !DEVICE_CHECK_PORTS.contains(&port) {
+                        follow_up_probes.push((index, address.clone(), port));
+                    }
                 }
             }
         }
+        // Count what is actually about to be sent, not just the worst case.
+        ensure_within_request_limit(probes.len() + follow_up_probes.len(), limits)?;
+        control.set_total((probes.len() + follow_up_probes.len()) as u32);
+        if run_network_probes(&follow_up_probes, &mut host_results, limits, control).await? {
+            finish = Finish::Cancelled;
+        }
     }
-    // Count what is actually about to be sent, not just the worst case.
-    ensure_within_request_limit(probes.len() + follow_up_probes.len(), limits)?;
-    run_network_probes(&follow_up_probes, &mut host_results, limits).await?;
 
-    Ok(addresses
+    let stopped = finish == Finish::Cancelled;
+    let addresses_checked = if stopped {
+        host_results
+            .iter()
+            .filter(|results| results.len() >= DEVICE_CHECK_PORTS.len())
+            .count()
+    } else {
+        addresses.len()
+    };
+    let hosts = addresses
         .iter()
         .cloned()
         .zip(host_results)
+        // A stopped scan must not list addresses it never reached as "no response".
+        .filter(|(_, results)| !stopped || !results.is_empty())
         .map(|(address, mut results)| {
             results.sort_by_key(|result| result.port);
             let responded = results
@@ -252,7 +324,12 @@ async fn scan_range(
                 results,
             }
         })
-        .collect())
+        .collect();
+    Ok(RangeScan {
+        hosts,
+        addresses_checked,
+        finish,
+    })
 }
 
 // Each probe is one connection attempt, and an open port may add one more to identify it.
@@ -527,13 +604,39 @@ fn safe_excerpt(value: &str) -> String {
         .collect()
 }
 
+// Waits for every connection in the batch. The moment the scan is stopped, the
+// connections still in flight are dropped, and only the ones already finished are kept.
+// The flag is true when the batch was cut short.
+async fn collect_batch<T: Send + 'static>(
+    mut attempts: JoinSet<T>,
+    control: &ScanControl,
+) -> Result<(Vec<T>, bool), String> {
+    let mut finished = Vec::new();
+    loop {
+        tokio::select! {
+            _ = control.cancelled() => return Ok((finished, true)),
+            next = attempts.join_next() => match next {
+                Some(Ok(value)) => finished.push(value),
+                Some(Err(error)) => return Err(format!("Port check task failed: {error}")),
+                None => return Ok((finished, false)),
+            },
+        }
+    }
+}
+
 // Keep the number of TCP attempts active at the same time within the approved limit.
+// Returns true if the scan was stopped before every probe was made.
 async fn run_network_probes(
     probes: &[(usize, String, u16)],
     host_results: &mut [Vec<DiscoveredPort>],
     limits: &ScanLimits,
-) -> Result<(), String> {
+    control: &ScanControl,
+) -> Result<bool, String> {
     for group in probes.chunks(limits.max_parallel as usize) {
+        // Waits here while paused; once stopped, no new connection is opened.
+        if control.checkpoint().await.is_err() {
+            return Ok(true);
+        }
         let mut attempts = JoinSet::new();
         for (host_index, address, port) in group {
             let host_index = *host_index;
@@ -547,13 +650,16 @@ async fn run_network_probes(
                 )
             });
         }
-        while let Some(result) = attempts.join_next().await {
-            let (host_index, port_result) =
-                result.map_err(|error| format!("Port check task failed: {error}"))?;
+        let (batch, stopped) = collect_batch(attempts, control).await?;
+        control.add_done(batch.len() as u32);
+        for (host_index, port_result) in batch {
             host_results[host_index].push(port_result);
         }
+        if stopped {
+            return Ok(true);
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -848,5 +954,122 @@ mod tests {
             "addressesChecked":2,"hosts":[],"createdAt":1}"#;
         let run: NetworkDiscoveryRun = serde_json::from_str(old).unwrap();
         assert!(run.approved_scope.is_none());
+    }
+
+    // ---------- pausing and stopping ----------
+
+    fn host_scan(shown: &str) -> (Assessment, DiscoverHostRequest) {
+        (
+            assessment_with(TargetKind::Host, shown, true),
+            host_request(EnvironmentKind::Development, 0, shown),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_host_scan_that_is_never_stopped_finishes_every_port() {
+        let (a, request) = host_scan("127.0.0.1");
+        let control = ScanControl::new();
+        let (run, finish) = discover_host_controlled(&a, &request, &control)
+            .await
+            .unwrap();
+        assert_eq!(finish, Finish::Completed);
+        assert_eq!(run.results.len(), COMMON_TCP_PORTS.len());
+        let total = COMMON_TCP_PORTS.len() as u32;
+        assert_eq!(control.progress(), (total, total));
+    }
+
+    #[tokio::test]
+    async fn a_host_scan_stopped_before_it_starts_checks_no_ports() {
+        let (a, request) = host_scan("127.0.0.1");
+        let control = ScanControl::new();
+        control.cancel();
+        let (run, finish) = discover_host_controlled(&a, &request, &control)
+            .await
+            .unwrap();
+        assert_eq!(finish, Finish::Cancelled);
+        assert!(run.results.is_empty(), "no check may start after a stop");
+        assert_eq!(control.progress().0, 0);
+        // The record still says exactly what had been approved.
+        assert!(run.approved_scope.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_paused_host_scan_makes_no_progress_until_resumed() {
+        let (a, request) = host_scan("127.0.0.1");
+        let control = ScanControl::new();
+        control.pause();
+        let task_control = control.clone();
+        let task =
+            tokio::spawn(
+                async move { discover_host_controlled(&a, &request, &task_control).await },
+            );
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!task.is_finished(), "a paused scan must not finish");
+        assert_eq!(
+            control.progress().0,
+            0,
+            "a paused scan must not make checks"
+        );
+
+        control.resume();
+        let (run, finish) = task.await.unwrap().unwrap();
+        assert_eq!(finish, Finish::Completed);
+        assert_eq!(run.results.len(), COMMON_TCP_PORTS.len());
+    }
+
+    #[tokio::test]
+    async fn a_range_scan_stopped_before_it_starts_reports_no_hosts_not_silent_hosts() {
+        let a = assessment_with(TargetKind::Network, "10.0.0.0/30", true);
+        let request = network_request(true, 0, "10.0.0.0/30");
+        let control = ScanControl::new();
+        control.cancel();
+
+        let (run, finish) = discover_network_controlled(&a, &request, &control)
+            .await
+            .unwrap();
+        assert_eq!(finish, Finish::Cancelled);
+        // Addresses never reached must not be listed as "no response".
+        assert!(run.hosts.is_empty());
+        assert_eq!(run.addresses_checked, 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_drops_connections_still_waiting_and_keeps_the_finished_ones() {
+        let control = ScanControl::new();
+        let mut batch = JoinSet::new();
+        batch.spawn(async { 1 });
+        batch.spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            2
+        });
+
+        let stopper = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stopper.cancel();
+        });
+        let started = Instant::now();
+        let (finished, stopped) = collect_batch(batch, &control).await.unwrap();
+
+        assert!(stopped);
+        assert_eq!(finished, [1], "the finished check is kept");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stopping must not wait for slow connections"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_nobody_stops_returns_everything() {
+        let control = ScanControl::new();
+        let mut batch = JoinSet::new();
+        for number in 0..5 {
+            batch.spawn(async move { number });
+        }
+        let (mut finished, stopped) = collect_batch(batch, &control).await.unwrap();
+        finished.sort();
+        assert!(!stopped);
+        assert_eq!(finished, [0, 1, 2, 3, 4]);
     }
 }

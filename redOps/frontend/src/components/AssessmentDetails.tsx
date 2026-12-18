@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Activity, Clock3, Play, Radar, ShieldCheck, X } from "lucide-react";
-import type { Assessment, AssessmentEnvironment, AssessmentTarget, HostDiscoveryRun, NetworkDiscoveryRun, ScanRun } from "../types";
-import { environmentLabel, potentialPlaintextService, serviceLabel, targetLabel, triggerLabel } from "../types";
+import type { Assessment, AssessmentEnvironment, AssessmentTarget, HostDiscoveryRun, NetworkDiscoveryRun, ScanJob, ScanRun } from "../types";
+import { environmentLabel, jobIsActive, potentialPlaintextService, serviceLabel, targetLabel, triggerLabel } from "../types";
+import { PartialBadge, ScanActivity, ScanProgress } from "./ScanProgress";
 
 type Props = { assessment: Assessment; onClose: () => void; onNetworkScanComplete?: () => void };
 
@@ -31,116 +32,126 @@ export default function AssessmentDetails({ assessment, onClose, onNetworkScanCo
   const [runs, setRuns] = useState<ScanRun[]>([]);
   const [discoveryRuns, setDiscoveryRuns] = useState<HostDiscoveryRun[]>([]);
   const [networkRuns, setNetworkRuns] = useState<NetworkDiscoveryRun[]>([]);
+  const [jobs, setJobs] = useState<ScanJob[]>([]);
   const [loading, setLoading] = useState(false);
-  const [running, setRunning] = useState("");
   const [error, setError] = useState("");
   const [rangeToConfirm, setRangeToConfirm] = useState<{ environment: AssessmentEnvironment; targetIndex: number } | null>(null);
   const [rangePermissionConfirmed, setRangePermissionConfirmed] = useState(false);
 
-  // Load past results when this assessment is opened.
-  useEffect(() => {
-    if (!isTauri()) return;
-    setLoading(true);
-    Promise.all([
+  const jobsById = Object.fromEntries(jobs.map((job) => [job.id, job]));
+  const anyActive = jobs.some(jobIsActive);
+  const wasActive = useRef<Set<string>>(new Set());
+
+  // The saved results (finished scans only; a running scan saves when it ends).
+  function loadResults() {
+    return Promise.all([
       invoke<ScanRun[]>("list_scan_runs", { assessmentId: assessment.id }),
       invoke<HostDiscoveryRun[]>("list_discovery_runs", { assessmentId: assessment.id }),
       invoke<NetworkDiscoveryRun[]>("list_network_discovery_runs", { assessmentId: assessment.id }),
-    ])
-      .then(([checks, discoveries, networkDiscoveries]) => {
-        setRuns(checks);
-        setDiscoveryRuns(discoveries);
-        setNetworkRuns(networkDiscoveries);
-      })
+    ]).then(([checks, discoveries, networkDiscoveries]) => {
+      setRuns(checks);
+      setDiscoveryRuns(discoveries);
+      setNetworkRuns(networkDiscoveries);
+    });
+  }
+
+  // Load past results and scans when this assessment is opened.
+  useEffect(() => {
+    if (!isTauri()) return;
+    setLoading(true);
+    wasActive.current = new Set();
+    Promise.all([loadResults(), invoke<ScanJob[]>("list_scan_jobs", { assessmentId: assessment.id }).then(setJobs)])
       .catch((cause) => setError(String(cause)))
       .finally(() => setLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assessment.id]);
 
-  async function checkTarget(environment: AssessmentEnvironment, target: AssessmentTarget, targetIndex: number) {
+  // While any scan is active, ask Rust for its live status and progress every second.
+  useEffect(() => {
+    if (!isTauri() || !anyActive) return;
+    const timer = setInterval(() => {
+      invoke<ScanJob[]>("list_scan_jobs", { assessmentId: assessment.id })
+        .then(setJobs)
+        .catch((cause) => setError(String(cause)));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [anyActive, assessment.id]);
+
+  // When a scan ends (finished, stopped or failed), its results have just been saved: show them.
+  useEffect(() => {
+    const active = new Set(jobs.filter(jobIsActive).map((job) => job.id));
+    const ended = jobs.filter((job) => wasActive.current.has(job.id) && !active.has(job.id));
+    wasActive.current = active;
+    if (ended.length === 0 || !isTauri()) return;
+    loadResults().catch((cause) => setError(String(cause)));
+    if (ended.some((job) => job.kind === "networkRange" && job.status !== "failed")) onNetworkScanComplete?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobs]);
+
+  // Starts a scan. Rust checks everything first and answers at once; the scan then runs in the background.
+  async function startScan(command: string, request: Record<string, unknown>, notInApp: string) {
     if (!isTauri()) {
-      setError("Run endpoint checks in the redOps desktop app.");
+      setError(notInApp);
       return;
     }
-
-    const runningKey = `${environment.kind}-${targetIndex}`;
-    setRunning(runningKey);
     setError("");
     try {
-      // Rust checks this exact saved host and port, then records the result in PostgreSQL.
-      const run = await invoke<ScanRun>("run_target_check", {
-        request: {
-          assessmentId: assessment.id,
-          environment: environment.kind,
-          targetIndex,
-          // Rust refuses the scan if the saved target is no longer this one.
-          expectedTarget: targetLabel(target),
-        },
-      });
-      setRuns((current) => [run, ...current]);
+      const job = await invoke<ScanJob>(command, { request });
+      setJobs((current) => [job, ...current.filter((other) => other.id !== job.id)]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setRunning("");
     }
   }
 
-  async function discoverPorts(environment: AssessmentEnvironment, targetIndex: number) {
-    if (!isTauri()) {
-      setError("Run host discovery in the redOps desktop app.");
-      return;
-    }
-
-    const runningKey = `discovery-${environment.kind}-${targetIndex}`;
-    setRunning(runningKey);
+  async function controlScan(command: "pause_scan" | "resume_scan" | "cancel_scan", job: ScanJob) {
     setError("");
     try {
-      // Rust checks a fixed list of common TCP ports on this saved host only.
-      const run = await invoke<HostDiscoveryRun>("discover_host_ports", {
-        request: {
-          assessmentId: assessment.id,
-          environment: environment.kind,
-          targetIndex,
-          expectedTarget: targetLabel(environment.targets[targetIndex]),
-        },
-      });
-      setDiscoveryRuns((current) => [run, ...current]);
+      await invoke(command, { jobId: job.id });
+      const fresh = await invoke<ScanJob[]>("list_scan_jobs", { assessmentId: assessment.id });
+      setJobs(fresh);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setRunning("");
     }
+  }
+
+  function activeJobFor(environment: AssessmentEnvironment, target: AssessmentTarget): ScanJob | undefined {
+    return jobs.find((job) => jobIsActive(job) && job.environment === environment.kind && job.target === targetLabel(target));
+  }
+
+  // Rust checks this exact saved host and port, then records the result in PostgreSQL.
+  function checkTarget(environment: AssessmentEnvironment, target: AssessmentTarget, targetIndex: number) {
+    return startScan("run_target_check", {
+      assessmentId: assessment.id,
+      environment: environment.kind,
+      targetIndex,
+      // Rust refuses the scan if the saved target is no longer this one.
+      expectedTarget: targetLabel(target),
+    }, "Run endpoint checks in the redOps desktop app.");
+  }
+
+  // Rust checks a fixed list of common TCP ports on this saved host only.
+  function discoverPorts(environment: AssessmentEnvironment, targetIndex: number) {
+    return startScan("discover_host_ports", {
+      assessmentId: assessment.id,
+      environment: environment.kind,
+      targetIndex,
+      expectedTarget: targetLabel(environment.targets[targetIndex]),
+    }, "Run host discovery in the redOps desktop app.");
   }
 
   async function startNetworkDiscovery() {
-    if (!isTauri()) {
-      setError("Run network discovery in the redOps desktop app.");
-      setRangeToConfirm(null);
-      return;
-    }
     if (!rangeToConfirm || !rangePermissionConfirmed) return;
     const { environment, targetIndex } = rangeToConfirm;
-    const runningKey = `network-${environment.kind}-${targetIndex}`;
-    setRunning(runningKey);
     setRangeToConfirm(null);
     setRangePermissionConfirmed(false);
-    setError("");
-    try {
-      // Rust checks that this is still the saved private range before connecting to anything.
-      const run = await invoke<NetworkDiscoveryRun>("discover_network_range", {
-        request: {
-          assessmentId: assessment.id,
-          environment: environment.kind,
-          targetIndex,
-          expectedTarget: targetLabel(environment.targets[targetIndex]),
-          confirmed: true,
-        },
-      });
-      setNetworkRuns((current) => [run, ...current]);
-      onNetworkScanComplete?.();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setRunning("");
-    }
+    // Rust checks that this is still the saved private range before connecting to anything.
+    await startScan("discover_network_range", {
+      assessmentId: assessment.id,
+      environment: environment.kind,
+      targetIndex,
+      expectedTarget: targetLabel(environment.targets[targetIndex]),
+      confirmed: true,
+    }, "Run network discovery in the redOps desktop app.");
   }
 
   function addressCountFor(target: AssessmentTarget): number | null {
@@ -178,23 +189,23 @@ export default function AssessmentDetails({ assessment, onClose, onNetworkScanCo
                   </div>
                   <div className="space-y-2">
                     {environment.targets.map((target, targetIndex) => {
-                      const runningKey = `${environment.kind}-${targetIndex}`;
                       const supported = target.kind !== "network" && target.port !== null;
-                      const discoveryKey = `discovery-${environment.kind}-${targetIndex}`;
-                      const networkKey = `network-${environment.kind}-${targetIndex}`;
-                      return <div key={`${target.kind}-${target.address}-${target.port}`} className="flex flex-col gap-3 rounded-lg border border-white/[0.06] bg-black/20 px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
+                      const activeJob = activeJobFor(environment, target);
+                      return <div key={`${target.kind}-${target.address}-${target.port}`} className="rounded-lg border border-white/[0.06] bg-black/20 px-3 py-3"><div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                         <div><code className="text-[11px] text-zinc-300">{targetLabel(target)}</code><p className="mt-1 text-[9px] text-zinc-600">{target.kind === "network" ? "Network range" : target.kind === "localService" ? "Local service" : "Host"}</p></div>
                         <div className="flex flex-wrap gap-2">
-                          {target.kind === "host" && <button disabled={running !== ""} onClick={() => discoverPorts(environment, targetIndex)} className="inline-flex items-center justify-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/[0.12] disabled:cursor-not-allowed disabled:opacity-40">
-                            <Radar size={12} /> {running === discoveryKey ? "Checking ports…" : "Find open ports"}
+                          {target.kind === "host" && <button disabled={!!activeJob} onClick={() => discoverPorts(environment, targetIndex)} className="inline-flex items-center justify-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/[0.12] disabled:cursor-not-allowed disabled:opacity-40">
+                            <Radar size={12} /> Find open ports
                           </button>}
-                          {target.kind === "network" && <button disabled={running !== ""} onClick={() => { setRangePermissionConfirmed(false); setRangeToConfirm({ environment, targetIndex }); }} className="inline-flex items-center justify-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/[0.12] disabled:cursor-not-allowed disabled:opacity-40">
-                            <Radar size={12} /> {running === networkKey ? "Scanning range…" : "Scan network range"}
+                          {target.kind === "network" && <button disabled={!!activeJob} onClick={() => { setRangePermissionConfirmed(false); setRangeToConfirm({ environment, targetIndex }); }} className="inline-flex items-center justify-center gap-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] px-3 py-2 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/[0.12] disabled:cursor-not-allowed disabled:opacity-40">
+                            <Radar size={12} /> Scan network range
                           </button>}
-                          <button disabled={!supported || running !== ""} onClick={() => checkTarget(environment, target, targetIndex)} className="inline-flex items-center justify-center gap-2 rounded-lg border border-red-500/20 bg-red-500/[0.08] px-3 py-2 text-[10px] font-medium text-red-200 transition hover:bg-red-500/[0.14] disabled:cursor-not-allowed disabled:opacity-40">
-                            <Play size={12} /> {running === runningKey ? "Checking…" : supported ? "Check this port" : "Port check later"}
+                          <button disabled={!supported || !!activeJob} onClick={() => checkTarget(environment, target, targetIndex)} className="inline-flex items-center justify-center gap-2 rounded-lg border border-red-500/20 bg-red-500/[0.08] px-3 py-2 text-[10px] font-medium text-red-200 transition hover:bg-red-500/[0.14] disabled:cursor-not-allowed disabled:opacity-40">
+                            <Play size={12} /> {supported ? "Check this port" : "Port check later"}
                           </button>
                         </div>
+                      </div>
+                      {activeJob && <ScanProgress job={activeJob} onPause={(job) => controlScan("pause_scan", job)} onResume={(job) => controlScan("resume_scan", job)} onStop={(job) => controlScan("cancel_scan", job)} />}
                       </div>;
                     })}
                   </div>
@@ -202,6 +213,8 @@ export default function AssessmentDetails({ assessment, onClose, onNetworkScanCo
               ))}
             </div>
           </section>
+
+          <ScanActivity jobs={jobs} />
 
           <section>
             <div className="mb-3 flex items-center justify-between"><h3 className="text-[11px] font-semibold uppercase tracking-[.16em] text-zinc-400">Host discovery history</h3><span className="text-[10px] text-zinc-600">{discoveryRuns.length} saved</span></div>
@@ -214,7 +227,7 @@ export default function AssessmentDetails({ assessment, onClose, onNetworkScanCo
                     return name ? [`${result.port} ${name}`] : [];
                   });
                   return <article key={run.id} className="rounded-xl border border-white/[0.07] bg-black/15 p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="font-mono text-[11px] text-zinc-300">{run.target}</p><p className="mt-1 text-[9px] text-zinc-600">{environmentLabel[run.environment]} · {new Date(run.createdAt * 1000).toLocaleString()}</p></div><span className="rounded-full border border-white/10 px-2 py-1 text-[9px] text-zinc-500">{openPorts.length} open / {run.results.length} checked</span></div>
+                    <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="font-mono text-[11px] text-zinc-300">{run.target}</p><p className="mt-1 text-[9px] text-zinc-600">{environmentLabel[run.environment]} · {new Date(run.createdAt * 1000).toLocaleString()}</p></div><div className="flex flex-wrap gap-1.5"><PartialBadge job={jobsById[run.id]} /><span className="rounded-full border border-white/10 px-2 py-1 text-[9px] text-zinc-500">{openPorts.length} open / {run.results.length} checked</span></div></div>
                     <p className="mt-3 text-[10px] text-zinc-500">{openPorts.length ? `Open ports: ${openPorts.map((result) => `${result.port} ${serviceLabel(result.port, result.service)}`).join(", ")}` : "No open ports found in the checked list."}</p>
                     {plaintextPorts.length > 0 && <p className="mt-2 text-[10px] leading-relaxed text-amber-300">Review possible unencrypted services: {plaintextPorts.join(", ")}. They may send information without encryption; redOps did not send credentials.</p>}
                     <details className="mt-2"><summary className="cursor-pointer text-[9px] text-zinc-600 hover:text-zinc-400">Show all port results</summary><div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3">{run.results.map((result) => <span key={result.port} className="rounded-md bg-white/[0.025] px-2 py-1.5 text-[9px] text-zinc-500"><span className="block">TCP {result.port} · {serviceLabel(result.port, result.service)} · <span className={result.outcome === "open" ? "text-emerald-300" : ""}>{portOutcomeLabel[result.outcome]}</span></span>{result.service?.evidence && <span className="mt-1 block break-words text-[8px] text-zinc-600">{result.service.evidence}</span>}</span>)}</div></details>
@@ -232,7 +245,7 @@ export default function AssessmentDetails({ assessment, onClose, onNetworkScanCo
                   const respondingHosts = run.hosts.filter((host) => host.responded);
                   const silentHosts = run.hosts.filter((host) => !host.responded);
                   return <article key={run.id} className="rounded-xl border border-white/[0.07] bg-black/15 p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="font-mono text-[11px] text-zinc-300">{run.range}</p><p className="mt-1 text-[9px] text-zinc-600">{environmentLabel[run.environment]} · {new Date(run.createdAt * 1000).toLocaleString()}</p></div><span className="rounded-full border border-white/10 px-2 py-1 text-[9px] text-zinc-500">{respondingHosts.length} responded / {run.addressesChecked} checked</span></div>
+                    <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="font-mono text-[11px] text-zinc-300">{run.range}</p><p className="mt-1 text-[9px] text-zinc-600">{environmentLabel[run.environment]} · {new Date(run.createdAt * 1000).toLocaleString()}</p></div><div className="flex flex-wrap gap-1.5"><PartialBadge job={jobsById[run.id]} /><span className="rounded-full border border-white/10 px-2 py-1 text-[9px] text-zinc-500">{respondingHosts.length} responded / {run.addressesChecked} checked</span></div></div>
                     {respondingHosts.length === 0 ? <p className="mt-3 text-[10px] text-zinc-500">No devices replied to these port checks. Some devices may block them.</p> : <div className="mt-3 space-y-2">{respondingHosts.map((host) => {
                       const openPorts = host.results.filter((result) => result.outcome === "open");
                       const plaintextPorts = openPorts.flatMap((result) => {
@@ -272,7 +285,7 @@ export default function AssessmentDetails({ assessment, onClose, onNetworkScanCo
             <p className="mt-2 text-xs leading-relaxed text-zinc-400">Range: <code className="text-zinc-200">{target?.address}</code></p>
             <p className="mt-2 text-xs leading-relaxed text-zinc-500">RedOps first tries 4 TCP ports on up to {addressCount ?? "an unsupported number of"} addresses. It then checks the remaining ports only on devices that reply. Only private IPv4 ranges from /24 to /30 are supported. Devices that block these first checks may not be found.</p>
             <label className="mt-4 flex cursor-pointer items-start gap-2.5 rounded-lg border border-white/[0.07] bg-black/20 p-3 text-[11px] leading-relaxed text-zinc-400"><input type="checkbox" checked={rangePermissionConfirmed} onChange={(event) => setRangePermissionConfirmed(event.target.checked)} className="mt-0.5 accent-red-500" /><span>I own this range or have permission to check it.</span></label>
-            <div className="mt-5 flex justify-end gap-2"><button onClick={() => { setRangeToConfirm(null); setRangePermissionConfirmed(false); }} className="rounded-lg border border-white/10 px-3 py-2 text-[10px] font-medium text-zinc-400 hover:bg-white/[0.05]">Cancel</button><button disabled={!rangePermissionConfirmed || addressCount === null || running !== ""} onClick={startNetworkDiscovery} className="rounded-lg bg-red-600 px-3 py-2 text-[10px] font-semibold text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40">Start scan</button></div>
+            <div className="mt-5 flex justify-end gap-2"><button onClick={() => { setRangeToConfirm(null); setRangePermissionConfirmed(false); }} className="rounded-lg border border-white/10 px-3 py-2 text-[10px] font-medium text-zinc-400 hover:bg-white/[0.05]">Cancel</button><button disabled={!rangePermissionConfirmed || addressCount === null} onClick={startNetworkDiscovery} className="rounded-lg bg-red-600 px-3 py-2 text-[10px] font-semibold text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40">Start scan</button></div>
           </section>
         </div>;
       })()}

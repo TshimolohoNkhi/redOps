@@ -150,3 +150,37 @@ export function potentialPlaintextService(
     ? service?.name ?? `Likely ${name}`
     : null;
 }
+
+// How one scan attempt is going, or how it ended. A stopped or failed scan is
+// never "completed", and a stopped scan's results are marked partial.
+export type JobStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+
+export type ScanJob = {
+  id: string;
+  assessmentId: string;
+  kind: "singlePort" | "hostPorts" | "networkRange";
+  environment: EnvironmentKind;
+  target: string;
+  status: JobStatus;
+  progressDone: number;
+  progressTotal: number;
+  partial: boolean;
+  reason: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  // True when the scan is running on another machine that shares this database.
+  // This machine can show it but cannot pause or stop it.
+  remote?: boolean;
+};
+
+export const jobIsActive = (job: Pick<ScanJob, "status">): boolean =>
+  job.status === "queued" || job.status === "running" || job.status === "paused";
+
+// Rust sets this reason on a scan that was told to stop but is still saving.
+export const isStopping = (job: ScanJob): boolean => jobIsActive(job) && job.reason === "Stopping";
+
+export const scanKindLabel: Record<ScanJob["kind"], string> = {
+  singlePort: "Port check",
+  hostPorts: "Port discovery",
+  networkRange: "Network range scan",
+};
